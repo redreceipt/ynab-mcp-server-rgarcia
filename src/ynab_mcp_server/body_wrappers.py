@@ -5,12 +5,10 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-import httpx
-from fastmcp.utilities.logging import get_logger
+import httpx2
+from fastmcp.server.providers.openapi import OpenAPITool
 from fastmcp.utilities.openapi.director import RequestDirector
 from fastmcp.utilities.openapi.models import HTTPRoute, JsonSchema
-
-logger = get_logger(__name__)
 
 
 def _resolve_schema_refs(schema: JsonSchema, defs: dict[str, Any]) -> JsonSchema:
@@ -99,9 +97,7 @@ def flatten_wrapped_body_parameters(
 
     flattened = deepcopy(parameters)
     flattened_props = {
-        key: value
-        for key, value in deepcopy(props).items()
-        if key != wrapper_name
+        key: value for key, value in deepcopy(props).items() if key != wrapper_name
     }
     existing_names = set(flattened_props)
 
@@ -116,7 +112,9 @@ def flatten_wrapped_body_parameters(
         inner_required = []
 
     for inner_name, inner_prop_schema in inner_props.items():
-        flat_name = inner_name if inner_name not in existing_names else f"{inner_name}__body"
+        flat_name = (
+            inner_name if inner_name not in existing_names else f"{inner_name}__body"
+        )
         existing_names.add(flat_name)
         flattened_props[flat_name] = deepcopy(inner_prop_schema)
         flattened_map[flat_name] = {
@@ -137,88 +135,49 @@ def flatten_wrapped_body_parameters(
     return flattened, flattened_map, True
 
 
-def _set_nested_value(target: dict[str, Any], dotted_name: str, value: Any) -> None:
-    """Assign a nested dict value from a dotted path like `transaction.approved`."""
-    current = target
-    parts = dotted_name.split(".")
-    for part in parts[:-1]:
-        current = current.setdefault(part, {})
-    current[parts[-1]] = value
-
-
 class NestedBodyRequestDirector(RequestDirector):
-    """RequestDirector that understands dotted body paths for flattened tool args."""
+    """Restore wrapper arguments before handing serialization to FastMCP."""
 
-    def _unflatten_arguments(
+    def __init__(self, director: RequestDirector, original_route: HTTPRoute):
+        self._director = director
+        self._original_route = original_route
+        self._wrapper = next(
+            name
+            for name, mapping in original_route.parameter_map.items()
+            if mapping["location"] == "body"
+        )
+
+    def build(
         self,
         route: HTTPRoute,
         flat_args: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]:
-        path_params: dict[str, Any] = {}
-        query_params: dict[str, Any] = {}
-        header_params: dict[str, Any] = {}
-        body_props: dict[str, Any] = {}
-
-        if hasattr(route, "parameter_map") and route.parameter_map:
-            for arg_name, value in flat_args.items():
-                if value is None:
-                    continue
-
-                mapping = route.parameter_map.get(arg_name)
-                if mapping is None:
-                    logger.warning(
-                        "Argument '%s' not found in parameter map for %s",
-                        arg_name,
-                        route.operation_id,
-                    )
-                    continue
-
-                location = mapping["location"]
-                openapi_name = mapping["openapi_name"]
-
-                if location == "path":
-                    path_params[openapi_name] = value
-                elif location == "query":
-                    query_params[openapi_name] = value
-                elif location == "header":
-                    header_params[openapi_name] = value
-                elif location == "body":
-                    _set_nested_value(body_props, openapi_name, value)
-                else:
-                    logger.warning(
-                        "Unknown parameter location '%s' for %s",
-                        location,
-                        arg_name,
-                    )
-        else:
-            return super()._unflatten_arguments(route, flat_args)
-
-        body = body_props or None
-        return path_params, query_params, header_params, body
+        base_url: str = "http://localhost",
+    ) -> httpx2.Request:
+        args: dict[str, Any] = {}
+        body: dict[str, Any] = {}
+        for name, value in flat_args.items():
+            mapping = route.parameter_map.get(name)
+            if mapping is None:
+                continue
+            if mapping["location"] == "body":
+                if value is not None:
+                    body[mapping["openapi_name"].split(".", 1)[1]] = value
+            else:
+                args[name] = value
+        if body:
+            args[self._wrapper] = body
+        return self._director.build(self._original_route, args, base_url)
 
 
-def apply_body_wrapper_fixes(server: Any) -> None:
-    """Patch OpenAPI tools in-place so wrapper bodies become flat MCP args."""
-    tools = getattr(getattr(server, "_tool_manager", None), "_tools", {})
-    nested_director = None
-
-    for tool in tools.values():
-        route = getattr(tool, "_route", None)
-        if route is None or not getattr(route, "request_body", None):
-            continue
-
-        flattened_schema, flattened_map, changed = flatten_wrapped_body_parameters(
-            getattr(tool, "parameters", {}),
-            getattr(route, "parameter_map", {}),
-        )
-        if not changed:
-            continue
-
-        tool.parameters = flattened_schema
-        route.flat_param_schema = flattened_schema
-        route.parameter_map = flattened_map
-
-        if nested_director is None:
-            nested_director = NestedBodyRequestDirector(tool._director._spec)
-        tool._director = nested_director
-
+def flatten_tool_body(route: HTTPRoute, tool: OpenAPITool) -> None:
+    """Expose flat tool arguments while preserving the original HTTP route."""
+    if not route.request_body:
+        return
+    schema, parameter_map, changed = flatten_wrapped_body_parameters(
+        tool.parameters, route.parameter_map
+    )
+    if not changed:
+        return
+    tool._director = NestedBodyRequestDirector(tool._director, route.model_copy())
+    tool.parameters = route.flat_param_schema = schema
+    route.parameter_map = parameter_map

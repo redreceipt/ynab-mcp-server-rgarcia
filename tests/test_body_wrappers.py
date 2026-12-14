@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
+from fastmcp.utilities.openapi.director import RequestDirector
+from fastmcp.utilities.openapi.models import HTTPRoute, RequestBodyInfo
 from jsonschema_path import SchemaPath
 
-from fastmcp.utilities.openapi.models import HTTPRoute, RequestBodyInfo
 from ynab_mcp_server.body_wrappers import (
     NestedBodyRequestDirector,
     flatten_wrapped_body_parameters,
@@ -68,9 +70,11 @@ class BodyWrapperTests(unittest.TestCase):
             operation_id="updateTransaction",
             parameter_map={
                 "plan_id": {"location": "path", "openapi_name": "plan_id"},
-                "transaction_id": {"location": "path", "openapi_name": "transaction_id"},
-                "approved": {"location": "body", "openapi_name": "transaction.approved"},
-                "memo": {"location": "body", "openapi_name": "transaction.memo"},
+                "transaction_id": {
+                    "location": "path",
+                    "openapi_name": "transaction_id",
+                },
+                "transaction": {"location": "body", "openapi_name": "transaction"},
             },
             request_body=RequestBodyInfo(
                 required=True,
@@ -91,9 +95,24 @@ class BodyWrapperTests(unittest.TestCase):
             ),
         )
 
-        director = NestedBodyRequestDirector(SchemaPath.from_dict({"openapi": "3.1.0"}))
-        path_params, query_params, header_params, body = director._unflatten_arguments(
-            route,
+        director = NestedBodyRequestDirector(
+            RequestDirector(SchemaPath.from_dict({"openapi": "3.1.0"})), route
+        )
+        flattened_route = route.model_copy(
+            update={
+                "parameter_map": {
+                    "plan_id": route.parameter_map["plan_id"],
+                    "transaction_id": route.parameter_map["transaction_id"],
+                    "approved": {
+                        "location": "body",
+                        "openapi_name": "transaction.approved",
+                    },
+                    "memo": {"location": "body", "openapi_name": "transaction.memo"},
+                }
+            }
+        )
+        request = director.build(
+            flattened_route,
             {
                 "plan_id": "plan-1",
                 "transaction_id": "txn-1",
@@ -102,11 +121,9 @@ class BodyWrapperTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(path_params, {"plan_id": "plan-1", "transaction_id": "txn-1"})
-        self.assertEqual(query_params, {})
-        self.assertEqual(header_params, {})
+        self.assertEqual(request.url.path, "/plans/plan-1/transactions/txn-1")
         self.assertEqual(
-            body,
+            json.loads(request.content),
             {"transaction": {"approved": True, "memo": "looks good"}},
         )
 
